@@ -1,5 +1,8 @@
 import { afterAll, beforeAll, expect, test } from "vitest";
 import { createSourceData } from "../src/io";
+import { loadPlate } from "../src/ome";
+import { parse } from "../src/parsers/parse";
+import { openZarrRoot } from "../src/services/http";
 import { startFixtureServer } from "./fixture-server";
 
 /**
@@ -60,6 +63,39 @@ test("A plate is read as a grid, with its empty well left empty", async () => {
   expect(source.columnNames).toEqual(["1", "2"]);
   // Three of the four positions are imaged; B/2 is not, and must not become a cell.
   expect(source.loaders?.map((loader) => loader.name)).toEqual(["A1", "A2", "B1"]);
+});
+
+test("plate well indices control grid placement and click-through paths", async () => {
+  const source = `${origin}/plate-v04.zarr`;
+  const group = await openZarrRoot(source);
+  const plate = group.attrs.plate as unknown as Ome.Plate;
+  const parsed = parse({
+    ome: {
+      version: "0.6",
+      plate: {
+        ...plate,
+        wells: plate.wells.map((well, index) => (index === 0 ? { ...well, rowIndex: 1, columnIndex: 1 } : well)),
+      },
+    },
+  });
+  expect(parsed?.type).toBe("plate");
+  if (!parsed || parsed.type !== "plate") return;
+  let clickedSource: string | undefined;
+
+  const data = await loadPlate(
+    {
+      source,
+      onClick: (info) => {
+        clickedSource = (info as { imageSource?: string }).imageSource;
+      },
+    },
+    group,
+    (parsed.data as { plate: Ome.Plate }).plate,
+  );
+
+  expect(data.loaders?.[0]).toMatchObject({ name: "B2", row: 1, col: 1 });
+  data.onClick?.({ gridCoord: { row: 1, column: 1 } });
+  expect(clickedSource).toBe(`${source}/A/1`);
 });
 
 test("A well imaged twice offers both acquisitions, named from the plate above it", async () => {

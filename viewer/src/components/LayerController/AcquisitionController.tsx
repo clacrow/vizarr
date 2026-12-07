@@ -19,7 +19,7 @@ function AcquisitionController() {
   // id order is no better, so a time series would otherwise read out of sequence. Sort
   // is stable, so acquisitions without a start time keep the order they came in.
   const ordered = React.useMemo(
-    () => [...(acquisitions ?? [])].sort((a, b) => (a.starttime ?? 0) - (b.starttime ?? 0)),
+    () => [...(acquisitions ?? [])].sort((a, b) => Number(a.starttime ?? 0) - Number(b.starttime ?? 0)),
     [acquisitions],
   );
 

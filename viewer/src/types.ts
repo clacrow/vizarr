@@ -1,5 +1,5 @@
 declare namespace Ome {
-  type Version = "0.1";
+  type Version = "0.1" | "0.2" | "0.3" | "0.4" | "0.5" | "0.6" | "0.6.dev3";
 
   interface Channel {
     active: boolean;
@@ -44,12 +44,19 @@ declare namespace Ome {
     output?: string;
   };
 
-  type SceneTransformationMetadata = {
-    input: { path?: string; name: string };
+  type CoordinateSystemReference = string | { name: string };
+
+  type SceneInputReference = string | { path: string; name: string };
+
+  type CoordinateTransformationMapping = {
+    input: SceneInputReference;
+    output: CoordinateSystemReference;
+    type: string;
+    transformations: CoordinateTransformationType[];
   };
 
   interface Scene {
-    coordinateTransformations: SceneCoordinateTransformation[];
+    coordinateTransformations: CoordinateTransformationMapping[];
     coordinateSystems?: CoordinateSystem[];
   }
 
@@ -60,7 +67,7 @@ declare namespace Ome {
   type TranslationTranformation = { type: "translation"; translation: Array<number> };
   type SequenceTransformation = {
     type: "sequence";
-    transformations: Array<CoordinateTransformation>;
+    transformations: Array<CoordinateTransformationType>;
   };
   type RotationTransformation = { type: "rotation"; rotation: Array<Array<number>> };
   type AffineTransformation = { type: "affine"; affine: Array<Array<number>> };
@@ -73,9 +80,11 @@ declare namespace Ome {
     | RotationTransformation
     | AffineTransformation;
 
-  type CoordinateTransformation = TransformationMetadata & CoordinateTransformationType;
+  type CoordinateTransformation =
+    | (TransformationMetadata & CoordinateTransformationType)
+    | CoordinateTransformationMapping;
 
-  type SceneCoordinateTransformation = SceneTransformationMetadata & CoordinateTransformationType;
+  type SceneCoordinateTransformation = CoordinateTransformationMapping;
 
   interface Dataset {
     path: string;
@@ -85,7 +94,7 @@ declare namespace Ome {
   interface Multiscale {
     datasets: Array<Dataset>;
     version?: string;
-    coordinateSystems: CoordinateSystem[];
+    coordinateSystems?: CoordinateSystem[];
     selectedCoordinateSystem: string;
     coordinateTransformations?: CoordinateTransformation[];
   }
@@ -100,7 +109,8 @@ declare namespace Ome {
     name?: string;
     maximumfieldcount?: number;
     description?: string;
-    starttime?: number;
+    starttime?: number | Date;
+    endtime?: number | Date;
     /**
      * @deprecated
      */
@@ -110,16 +120,16 @@ declare namespace Ome {
   interface Plate {
     acquisitions?: Acquisition[];
     columns: { name: string }[];
-    field_count: 4;
-    name: string;
+    field_count?: number;
+    name?: string;
     rows: { name: string }[];
-    version: Version;
-    wells: { path: string }[];
+    version?: Version;
+    wells: { path: string; rowIndex?: number; columnIndex?: number }[];
   }
 
   interface Well {
     images: { path: string; acquisition?: number }[];
-    version: Version;
+    version?: Version;
   }
 
   interface ImageLabel {

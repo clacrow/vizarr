@@ -15,9 +15,48 @@ import type { ImageLabels, ImageLayerConfig, OnClickData, SourceData } from "./s
 /** Unique, defined image paths referenced by a scene's coordinate transformations. */
 export function getSceneImagePaths(scene: Ome.Scene): string[] {
   const paths = scene.coordinateTransformations
-    .map((transformation) => transformation.input.path)
+    .map((transformation) => (typeof transformation.input === "string" ? undefined : transformation.input.path))
     .filter((path): path is string => path !== undefined);
   return Array.from(new Set(paths));
+}
+
+function coordinateSystemName(reference: Ome.CoordinateSystemReference): string {
+  return typeof reference === "string" ? reference : reference.name;
+}
+
+function findCoordinateSystemPath(
+  transformations: Ome.CoordinateTransformationMapping[],
+  inputName: string,
+  outputName: string,
+  visited = new Set<string>(),
+): Ome.CoordinateTransformationMapping[] | undefined {
+  if (inputName === outputName) return [];
+  if (visited.has(inputName)) return undefined;
+
+  const nextVisited = new Set(visited).add(inputName);
+  for (const transformation of transformations) {
+    if (typeof transformation.input !== "string" || transformation.input !== inputName) continue;
+    const nextName = coordinateSystemName(transformation.output);
+    const remaining = findCoordinateSystemPath(transformations, nextName, outputName, nextVisited);
+    if (remaining) return [transformation, ...remaining];
+  }
+}
+
+function getImageTransformationPath(
+  scene: Ome.Scene,
+  imagePath: string,
+  targetName?: string,
+): Ome.CoordinateTransformationMapping[] | undefined {
+  const imageTransformations = scene.coordinateTransformations.filter(
+    (transformation) => typeof transformation.input !== "string" && transformation.input.path === imagePath,
+  );
+
+  for (const transformation of imageTransformations) {
+    const outputName = coordinateSystemName(transformation.output);
+    if (!targetName || outputName === targetName) return [transformation];
+    const remaining = findCoordinateSystemPath(scene.coordinateTransformations, outputName, targetName);
+    if (remaining) return [transformation, ...remaining];
+  }
 }
 
 export async function loadScene(
@@ -27,34 +66,35 @@ export async function loadScene(
   scene: Ome.Scene,
 ): Promise<SourceData[]> {
   log.debug("Loading scene", { source: config.source });
+  const selectedSystem = config.coordinateSystem
+    ? scene.coordinateSystems?.find((system) => system.name === config.coordinateSystem)
+    : scene.coordinateSystems?.[0];
+  if (config.coordinateSystem && !selectedSystem) {
+    throw new Error(`Coordinate system ${config.coordinateSystem} is not defined by the scene.`);
+  }
+  const targetName = selectedSystem?.name;
+  const axes = selectedSystem?.axes ?? getDefaultCoordinateSystem()[0].axes;
+
   const results = await Promise.all(
-    scene.coordinateTransformations.map(async (transformation: Ome.SceneTransformationMetadata) => {
-      const path = transformation.input.path;
+    getSceneImagePaths(scene).map(async (path) => {
+      const transformations = getImageTransformationPath(scene, path, targetName);
+      if (!transformations) {
+        throw new Error(`Scene image ${path} has no transformation path to ${targetName ?? "a coordinate system"}.`);
+      }
+
+      const input = transformations[0].input;
+      if (typeof input === "string") return [];
       log.debug("Creating source data for scene image", { path });
       const sourceDatas = await createSourceData({
         source: `${config.source}/${path}`,
-        coordinateSystem: transformation.input.name,
+        coordinateSystem: input.name,
       });
 
-      sourceDatas.map((sourceData) => {
-        const transformations = scene.coordinateTransformations.filter(
-          (transformation: Ome.SceneTransformationMetadata) => {
-            return transformation.input.path === path;
-          },
-        );
-        log.debug("Applying scene transformations", { source: config.source });
-
-        // @TODO For now we are assuming there is only a single coordinateSystem defined at the scene level
-        // Provision is made in the specification for multiple
-        // In this case we must provide a way for the user to change between coordinate systems
-        // For now we just select the first coordinate system in the list
-        const axes = scene.coordinateSystems ? scene.coordinateSystems[0].axes : getDefaultCoordinateSystem()[0].axes;
-
-        const sceneModelMatrix = coordinateTransformationsToMatrix(transformations, axes);
-        const modelMatrix = sourceData.model_matrix.multiplyLeft(sceneModelMatrix);
-        sourceData.model_matrix = modelMatrix;
-      });
-
+      const sceneTransformations = transformations.flatMap((transformation) => transformation.transformations);
+      const sceneModelMatrix = coordinateTransformationsToMatrix(sceneTransformations, axes);
+      for (const sourceData of sourceDatas) {
+        sourceData.model_matrix = sourceData.model_matrix.multiplyLeft(sceneModelMatrix);
+      }
       return sourceDatas;
     }),
   );
@@ -298,8 +338,16 @@ export async function loadPlate(
   // one it draws that acquisition across every well.
   const acquisitionId: number | undefined = config.acquisition ? Number.parseInt(config.acquisition) : undefined;
 
-  // Fields are by index and we assume at least 1 per Well
-  const wellPaths = plateAttrs.wells.map((well) => well.path);
+  // v0.6 names well positions explicitly; older metadata falls back to path segments.
+  const wellCoordinates = plateAttrs.wells.map((well) => {
+    const [pathRow, pathColumn] = well.path.split("/");
+    return {
+      path: well.path,
+      row: well.rowIndex ?? rows.indexOf(pathRow),
+      col: well.columnIndex ?? columns.indexOf(pathColumn),
+    };
+  });
+  const wellPaths = wellCoordinates.map((well) => well.path);
   const zarrVersion = await utils.guessZarrVersion(grp);
 
   /** The image for the chosen acquisition, or the first where there is no choice. */
@@ -357,11 +405,11 @@ export async function loadPlate(
   // Create loaders for every Well. Some loaders may be undefined if Wells are missing.
   const pyramids = await openGridPyramids(grp, wellImagePaths, datasetPaths, axis_labels);
   const loaders = wellImagePaths.map((wellImagePath, index) => {
-    const [row, col] = wellImagePath.split("/");
+    const { row, col } = wellCoordinates[index];
     return {
-      name: `${row}${col}`,
-      row: rows.indexOf(row),
-      col: columns.indexOf(col),
+      name: `${rows[row]}${columns[col]}`,
+      row,
+      col,
       ...pyramids[index],
     };
   });
@@ -402,10 +450,9 @@ export async function loadPlate(
       return;
     }
     const { row, column } = gridCoord;
+    const well = wellCoordinates.find((coordinate) => coordinate.row === row && coordinate.col === column);
     const imgSource =
-      typeof config.source === "string" && grp.path && !Number.isNaN(row) && !Number.isNaN(column)
-        ? utils.join(config.source, rows[row], columns[column])
-        : undefined;
+      typeof config.source === "string" && grp.path && well ? utils.join(config.source, well.path) : undefined;
     if (config.onClick) {
       info.layer = undefined;
       info.imageSource = imgSource;
@@ -417,7 +464,8 @@ export async function loadPlate(
       if (typeof config.source !== "string" || !grp.path || Number.isNaN(row) || Number.isNaN(column)) {
         return undefined;
       }
-      return utils.join(config.source, rows[row], columns[column]);
+      const well = wellCoordinates.find((coordinate) => coordinate.row === row && coordinate.col === column);
+      return well ? utils.join(config.source, well.path) : undefined;
     };
   }
   return sourceData;
@@ -445,22 +493,57 @@ function getImageTransformations(metadata: Ome.Multiscale[]): Ome.CoordinateTran
 export function getOrderedTransformations(
   metadata: Ome.Multiscale[],
   coordinateSystem: Ome.CoordinateSystem,
-): Ome.CoordinateTransformation[] {
+): Ome.CoordinateTransformationType[] {
   const resolutionTransformations = getResolutionTransformations(metadata);
   const imageTransformations = getImageTransformations(metadata);
-  const transformations = [
-    ...resolutionTransformations,
-    ...imageTransformations.filter((transformation) => {
-      return transformation.output === coordinateSystem.name;
-    }),
-  ];
+  const resolutionMappings = resolutionTransformations.filter(isCoordinateTransformationMapping);
 
-  return transformations;
+  if (resolutionMappings.length > 0) {
+    const imageMappings = imageTransformations.filter(isCoordinateTransformationMapping);
+    for (const mapping of resolutionMappings) {
+      const outputName = coordinateSystemName(mapping.output);
+      const remaining =
+        outputName === coordinateSystem.name
+          ? []
+          : findCoordinateSystemPath(imageMappings, outputName, coordinateSystem.name);
+      if (remaining) {
+        return [...mapping.transformations, ...remaining.flatMap((transformation) => transformation.transformations)];
+      }
+    }
+    throw new Error(`No multiscale transformation path reaches coordinate system ${coordinateSystem.name}.`);
+  }
+
+  return [
+    ...normalizeCoordinateTransformations(resolutionTransformations, coordinateSystem.name),
+    ...normalizeCoordinateTransformations(imageTransformations, coordinateSystem.name),
+  ];
 }
 
-function getHighestResolutionTransformations(metadata: Ome.Multiscale[]): Ome.CoordinateTransformation[] {
-  const transformations = metadata[0].datasets[0].coordinateTransformations;
-  return transformations ? transformations : [];
+function isCoordinateTransformationMapping(
+  transformation: Ome.CoordinateTransformation,
+): transformation is Ome.CoordinateTransformationMapping {
+  return "input" in transformation && "output" in transformation && "transformations" in transformation;
+}
+
+function normalizeCoordinateTransformations(
+  transformations: Ome.CoordinateTransformation[],
+  outputName: string,
+): Ome.CoordinateTransformationType[] {
+  return transformations.flatMap((transformation) => {
+    if (isCoordinateTransformationMapping(transformation)) {
+      if (coordinateSystemName(transformation.output) !== outputName) return [];
+      return transformation.transformations;
+    }
+    if (
+      "output" in transformation &&
+      transformation.output &&
+      coordinateSystemName(transformation.output) !== outputName
+    ) {
+      return [];
+    }
+    if (transformation.type === "sequence") return transformation.transformations;
+    return [transformation];
+  });
 }
 
 //Updating pre-0.6 axes to use the 0.6 coordinate systems metadata
@@ -519,10 +602,11 @@ export async function loadOmeMultiscales(
     ? attrs.multiscales[0].coordinateSystems
     : getDefaultCoordinateSystem(attrs.multiscales);
   const selectedCoordinateSystem = config.coordinateSystem
-    ? coordinateSystems.filter((coordinateSystem) => {
-        return coordinateSystem.name === config.coordinateSystem;
-      })[0]
+    ? coordinateSystems.find((coordinateSystem) => coordinateSystem.name === config.coordinateSystem)
     : coordinateSystems[0];
+  if (!selectedCoordinateSystem) {
+    throw new Error(`Coordinate system ${config.coordinateSystem} is not defined by the image.`);
+  }
   const axes = selectedCoordinateSystem.axes;
 
   const axis_labels = utils.getNgffAxisLabels(axes);
@@ -536,7 +620,7 @@ export async function loadOmeMultiscales(
     meta = await defaultMeta(lowresSource, axis_labels);
   }
 
-  const loader = await getImageLoader(attrs.multiscales, grp, axes);
+  const loader = await getImageLoader(attrs.multiscales, grp, selectedCoordinateSystem);
 
   let labelGroup = grp;
   let labelPath = "labels";
@@ -559,7 +643,7 @@ export async function loadOmeMultiscales(
     labels = await resolveOmeLabelsFromMultiscales(labelGroup, labelPath);
   }
   const orderedTransformations = getOrderedTransformations(attrs.multiscales, selectedCoordinateSystem);
-  const modelMatrix = coordinateTransformationsToMatrix(orderedTransformations, coordinateSystems[0].axes);
+  const modelMatrix = coordinateTransformationsToMatrix(orderedTransformations, axes);
   return {
     loader: loader,
     axis_labels,
@@ -577,14 +661,21 @@ export async function loadOmeMultiscales(
   };
 }
 
-async function getImageLoader(multiscales: Ome.Multiscale[], grp: zarr.Group<zarr.Readable>, axes: Ome.Axis[]) {
+async function getImageLoader(
+  multiscales: Ome.Multiscale[],
+  grp: zarr.Group<zarr.Readable>,
+  coordinateSystem: Ome.CoordinateSystem,
+) {
   const data = await utils.loadMultiscales(grp, multiscales);
 
   const tileSize = utils.guessTileSize(data[0]);
-  const axis_labels = utils.getNgffAxisLabels(axes);
+  const axis_labels = utils.getNgffAxisLabels(coordinateSystem.axes);
   const originalSizeZ = data[0].shape[axis_labels.indexOf("z")];
   const zDownsampled = isDownsampledZ(data, axis_labels.indexOf("z"), originalSizeZ);
-  const physicalSizes = getPhysicalSizes(axes, getHighestResolutionTransformations(multiscales));
+  const physicalSizes = getPhysicalSizes(
+    coordinateSystem.axes,
+    getOrderedTransformations(multiscales, coordinateSystem),
+  );
   return data.map(
     (arr, i) =>
       new ZarrPixelSource(arr, {
@@ -621,13 +712,14 @@ async function loadOmeImageLabel(
     ? attrs.multiscales[0].coordinateSystems
     : getDefaultCoordinateSystem(attrs.multiscales);
   const selectedCoordinateSystem = coordinateSystem
-    ? coordinateSystems.filter((system) => {
-        return system.name === coordinateSystem;
-      })[0]
+    ? coordinateSystems.find((system) => system.name === coordinateSystem)
     : coordinateSystems[0];
-  const loader = await getImageLoader(attrs.multiscales, node, selectedCoordinateSystem.axes);
+  if (!selectedCoordinateSystem) {
+    throw new Error(`Coordinate system ${coordinateSystem} is not defined by the label image.`);
+  }
+  const loader = await getImageLoader(attrs.multiscales, node, selectedCoordinateSystem);
   const orderedTransformations = getOrderedTransformations(attrs.multiscales, selectedCoordinateSystem);
-  const modelMatrix = coordinateTransformationsToMatrix(orderedTransformations, coordinateSystems[0].axes);
+  const modelMatrix = coordinateTransformationsToMatrix(orderedTransformations, selectedCoordinateSystem.axes);
   const colors = (attrs["image-label"]?.colors ?? []).map((d) => ({ labelValue: d["label-value"], rgba: d.rgba }));
   const labelSource = {
     name,

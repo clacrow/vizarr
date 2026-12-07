@@ -13,7 +13,7 @@ import {
   transformImagev06,
 } from "./transformers/ImageTransformers";
 
-export type Versions = "0.1" | "0.2" | "0.3" | "0.4" | "0.5" | "0.6" | "0.6" | "0.6.dev3";
+export type Versions = "0.1" | "0.2" | "0.3" | "0.4" | "0.5" | "0.6" | "0.6.dev3";
 export type ImageTypes = "image" | "well" | "plate" | "labels" | "label" | "scene" | "bf2Raw";
 
 const LabelsSchemav04 = z.object({

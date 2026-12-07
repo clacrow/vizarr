@@ -149,7 +149,7 @@ function applyCoordinateTranslationToMatrix(matrix: Matrix4, translation: Array<
 /**
  *Get physical size for specific resolution in multiscale image
  */
-export function getPhysicalSizes(axes: Ome.Axis[], transformations: Ome.CoordinateTransformation[]) {
+export function getPhysicalSizes(axes: Ome.Axis[], transformations: Ome.CoordinateTransformationType[]) {
   const ct = coordinateTransformationsToMatrix(transformations, axes);
   const matrixIndices = {
     x: 0,
