@@ -240,6 +240,21 @@ export function getNgffAxes(multiscales: unknown[]): Ome.Axis[] {
     });
   }
 
+  if (
+    typeof multiscales[0] === "object" &&
+    multiscales[0] &&
+    "coordinateSystems" in multiscales[0] &&
+    Array.isArray(multiscales[0].coordinateSystems)
+  ) {
+    const coordinateSystem = multiscales[0].coordinateSystems[0];
+    if (coordinateSystem && Array.isArray(coordinateSystem.axes)) {
+      return coordinateSystem.axes.map((axis) => {
+        const { name, type, unit } = axis;
+        return { name, type: type ?? getDefaultType(name), unit };
+      });
+    }
+  }
+
   const default_axes = [
     { type: "channel", name: "c" },
     { type: "space", name: "z" },
